@@ -15,6 +15,7 @@ const YINYUEKU = 'https://www.yinyueku.cn/api.php';
 const GEQUHAI = 'https://www.gequhai.com';
 const GD_API = 'https://music-api.gdstudio.xyz/api.php';
 const GD_REFERER = 'https://music.gdstudio.xyz/';
+let gdCooldownUntil = 0, gdFailStreak = 0; // GD 不可用则暂时跳过，避免每首歌白等
 const NETEASE_SEARCH = 'https://music.163.com/api/cloudsearch/pc';
 const NETEASE_PLAYLIST = 'https://music.163.com/api/playlist/detail?id=';
 const NETEASE_PLAYER = 'https://music.163.com/api/song/enhance/player/url/v1';
@@ -246,7 +247,7 @@ function sheets() { return SHEETS; }
 // ===== 主站 yinyueku.cn =====
 async function postYinyueku(body) {
   const resp = await requestText(YINYUEKU, {
-    method: 'POST', body, timeout: 10000,
+    method: 'POST', body, timeout: 25000,
     headers: {
       'User-Agent': UA,
       'Referer': 'https://www.yinyueku.cn/',
@@ -277,7 +278,7 @@ function extractUrl(resp) {
   } catch (e) { return null; }
 }
 async function searchMain(q) {
-  const body = 'types=search&search_meta=1&count=20&pages=1&name=' + enc(q);
+  const body = 'types=search&count=20&pages=1&name=' + enc(q);
   const resp = await postYinyueku(body);
   if (!resp) return [];
   const trimmed = resp.trim();
@@ -296,15 +297,33 @@ async function loadSheet(p) {
 async function search(keyword) {
   const q = str(keyword).trim();
   if (!q) throw new Error('请输入关键词');
-  let mainList = [], gqhList = [];
-  try { mainList = await searchMain(q); } catch (e) {}
-  try { gqhList = await searchGequhaiSync(q) || []; } catch (e) {}
+  // 两源并行，避免慢音源串行叠加等待
+  const [mainRes, gqhRes] = await Promise.allSettled([searchMain(q), searchGequhaiSync(q)]);
+  const mainList = mainRes.status === 'fulfilled' ? (mainRes.value || []) : [];
+  const gqhList = gqhRes.status === 'fulfilled' ? (gqhRes.value || []) : [];
   const merged = [], seen = new Set();
   for (const s of mainList) { const k = dedupKey(s); if (seen.add(k)) merged.push(s); }
   for (const s of gqhList) { const k = dedupKey(s); if (seen.add(k)) merged.push(s); }
   if (!merged.length) throw new Error('两个音源都没搜到相关歌曲');
   sortByRelevance(merged, q);
   return merged;
+}
+/** 流式搜索：主站与歌曲海谁先回就先给一批结果，界面可边搜边显示 */
+function searchStreaming(keyword, onChunk, onDone) {
+  const q = str(keyword).trim();
+  if (!q) { onDone && onDone('请输入关键词'); return; }
+  let left = 2, total = 0, done = false;
+  const finish = () => {
+    if (--left === 0 && !done) { done = true; onDone && onDone(total ? null : '两个音源都没搜到相关歌曲'); }
+  };
+  Promise.resolve().then(() => searchMain(q)).then(list => {
+    total += (list || []).length;
+    if (list && list.length && onChunk) onChunk(list);
+  }).catch(() => {}).finally(finish);
+  Promise.resolve().then(() => searchGequhaiSync(q)).then(list => {
+    total += (list || []).length;
+    if (list && list.length && onChunk) onChunk(list);
+  }).catch(() => {}).finally(finish);
 }
 async function resolveMainUrl(s) {
   const body = 'types=url&id=' + enc(s.urlId) + '&source=' + enc(s.source) + '&sign=' + enc(s.sign);
@@ -380,6 +399,38 @@ function gqHeaders(extra) {
     'X-Custom-Header': 'Key'
   }, extra || {});
 }
+// 歌曲海搜索/播放页首次直连返回 403 + Set-Cookie，带该 Cookie 重试才 200（实测不带 Cookie 永远 403）
+const gqCookies = {};
+function gqSaveCookies(headers) {
+  if (!headers) return;
+  let sc = headers['set-cookie'];
+  if (!sc) return;
+  if (!Array.isArray(sc)) sc = [sc];
+  for (const line of sc) {
+    const kv = String(line).split(';')[0];
+    const i = kv.indexOf('=');
+    if (i > 0) gqCookies[kv.slice(0, i).trim()] = kv.slice(i + 1).trim();
+  }
+}
+function gqCookieHeader() {
+  const keys = Object.keys(gqCookies);
+  return keys.length ? { Cookie: keys.map(k => k + '=' + gqCookies[k]).join('; ') } : {};
+}
+async function gqRequest(url, opt) {
+  const o = Object.assign({ timeout: 12000 }, opt || {});
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let r;
+    try {
+      r = await request(url, Object.assign({}, o, {
+        headers: Object.assign({ 'User-Agent': UA, 'Referer': GEQUHAI + '/' }, o.headers || {}, gqCookieHeader())
+      }));
+    } catch (e) { return null; }
+    gqSaveCookies(r.headers);
+    if (r.status === 200) return r.text;
+    if (r.status !== 403) return null;
+  }
+  return null;
+}
 function gqMatch(html, variable, quote) {
   const p = html.indexOf(variable);
   if (p < 0) return null;
@@ -427,13 +478,13 @@ async function searchGequhaiSync(keyword) {
   const q = str(keyword).trim();
   if (!q) return [];
   try {
-    await requestText(GEQUHAI + '/api/s', {
+    await gqRequest(GEQUHAI + '/api/s', {
       method: 'POST', body: 'keyword=' + enc(q),
-      headers: gqHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' }), timeout: 12000
+      headers: gqHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
     });
   } catch (e) {}
-  const html = await requestText(GEQUHAI + '/search?s=' + enc(q), {
-    headers: { 'User-Agent': UA, 'Referer': GEQUHAI + '/' }, timeout: 12000
+  const html = await gqRequest(GEQUHAI + '/search?s=' + enc(q), {
+    headers: { 'User-Agent': UA, 'Referer': GEQUHAI + '/' }
   });
   if (!html) return null;
   return parseGqSearch(html).map(it => makeSong({
@@ -449,22 +500,22 @@ function gqUid(s) {
 async function resolveGequhaiUrl(s) {
   const uid = gqUid(s);
   if (!uid) return null;
-  const html = await requestText(GEQUHAI + '/play/' + uid, {
+  const html = await gqRequest(GEQUHAI + '/play/' + uid, {
     headers: { 'User-Agent': UA, 'Referer': GEQUHAI + '/' }
   });
   if (!html) return null;
   let playId = gqMatch(html, 'window.play_id', "'") || gqMatch(html, 'window.play_id', '"');
   if (!playId || playId.length < 8) return null;
-  const resp = await requestText(GEQUHAI + '/api/music', {
+  const resp = await gqRequest(GEQUHAI + '/api/music', {
     method: 'POST', body: 'id=' + enc(playId) + '&type=0&uid=' + enc(uid),
-    headers: gqHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
+    headers: gqHeaders({ 'X-Requested-With': 'http', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
   });
   return extractUrl(resp);
 }
 async function resolveGequhaiPic(s) {
   const uid = gqUid(s);
   if (!uid) return null;
-  const html = await requestText(GEQUHAI + '/play/' + uid, {
+  const html = await gqRequest(GEQUHAI + '/play/' + uid, {
     headers: { 'User-Agent': UA, 'Referer': GEQUHAI + '/' }
   });
   if (!html) return null;
@@ -474,7 +525,7 @@ async function resolveGequhaiPic(s) {
 async function resolveGequhaiLyric(s) {
   const uid = gqUid(s);
   if (!uid) return [];
-  const html = await requestText(GEQUHAI + '/play/' + uid, {
+  const html = await gqRequest(GEQUHAI + '/play/' + uid, {
     headers: { 'User-Agent': UA, 'Referer': GEQUHAI + '/' }
   });
   if (!html) return [];
@@ -659,7 +710,9 @@ async function resolveNeteaseUrl(s) {
   const sid = s.songId || (s.id > 0 ? String(s.id) : '');
   if (!sid) return neteaseFallback(s);
   const outer = NETEASE_OUTER + sid + '.mp3';
-  const gdP = gdMirrorFlac(sid).then(u => u ? [u, '无损FLAC'] : null).catch(() => null);
+  const gdP = Date.now() < gdCooldownUntil
+    ? Promise.resolve(null)
+    : gdMirrorFlac(sid).then(u => u ? [u, '无损FLAC'] : null).catch(() => null);
   const exhighP = (async () => {
     const resp = await requestText(NETEASE_PLAYER + '?ids=%5B' + sid + '%5D&level=exhigh&encodeType=mp3', {
       method: 'POST', body: 'ids=[' + sid + ']&level=exhigh&encodeType=mp3',
@@ -712,6 +765,8 @@ async function resolveNeteaseUrl(s) {
     }).catch(() => { if (--left === 0 && !settled) finish(best); }));
     setTimeout(() => { if (!settled) finish(best); }, 1200);
   });
+  if (losslessWinner && losslessWinner.flac) gdFailStreak = 0;
+  else if (++gdFailStreak >= 2) { gdCooldownUntil = Date.now() + 60000; gdFailStreak = 0; }
   const winner = (losslessWinner && losslessWinner.flac) ? losslessWinner
     : (losslessWinner || await race(fallbackTasks, 0));
   if (winner) {
@@ -774,7 +829,7 @@ async function resolveNeteaseLyric(s) {
 }
 
 // 试听片段检测：Range 取真实总长度，<1.2MB（约 30s@320K / 75s@128K）判为试听/截断。
-// 探测失败不误杀；标称时长 <120s 的短音频不拦截。
+// 探测失败不误杀；不做短时长豁免（网易云试听常被标 dt=30s/45s，豁免会放行试听）。
 async function isPreviewClip(url, s) {
   if (!url || !/^https?:\/\//.test(url)) return false;
   try {
@@ -785,8 +840,6 @@ async function isPreviewClip(url, s) {
     if (cr) { const p = String(cr).split('/'); total = Number(p[p.length - 1]) || 0; }
     if (!total) total = Number(r.headers['content-length'] || 0);
     if (!total) return false;
-    const dur = Number(s && s.duration || 0);
-    if (dur > 0 && dur < 120000) return false;
     return total < 1200000;
   } catch (e) { return false; }
 }
@@ -801,25 +854,109 @@ async function upgradeFromPreview(s, fallbackUrl) {
       if (u && !(await isPreviewClip(u, s))) return u;
     } catch (e) {}
   }
+  try { const m = await resolveMainRaw(s) || await resolveByMainSearch(s); if (m) return m; } catch (e) {}
   if (fallbackUrl) return fallbackUrl;
   return fallbackResolve(s, false);
 }
 
-// ===== 统一分流入口 =====
-async function resolveUrl(s, forceBackup = false) {
+// ===== 统一分流入口（与安卓版对齐：官方快通道 + 直链缓存 + 单曲手动选源） =====
+const ROUTE_AUTO = 0, ROUTE_OFFICIAL = 1, ROUTE_LOSSLESS = 2, ROUTE_MAIN = 3, ROUTE_BACKUP = 4;
+function routeName(r) {
+  if (r === ROUTE_OFFICIAL) return '网易云官方 320K';
+  if (r === ROUTE_LOSSLESS) return '网易云无损优先';
+  if (r === ROUTE_MAIN) return '聚合主站';
+  if (r === ROUTE_BACKUP) return '歌曲海备用';
+  return '自动';
+}
+const URL_CACHE = new Map();
+const URL_TTL = 10 * 60 * 1000;
+function urlCacheKey(s) {
+  return s ? [str(s.source), str(s.urlId), str(s.sign)].join('|') : '';
+}
+function invalidateUrl(s) {
+  const k = urlCacheKey(s);
+  if (k) URL_CACHE.delete(k);
+}
+async function resolveFastNetease(s) {
+  const sid = str(s && s.urlId || '');
+  if (!sid || !/^\d{6,}$/.test(sid) || String(s.source || '').toLowerCase() !== 'netease') return null;
+  try {
+    const body = 'ids=[' + sid + ']&level=exhigh&encodeType=mp3';
+    const resp = await requestText(NETEASE_PLAYER + '?ids=%5B' + sid + '%5D&level=exhigh&encodeType=mp3', {
+      method: 'POST', body, timeout: 6000,
+      headers: neteaseHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
+    });
+    if (!resp) return null;
+    const d = (JSON.parse(resp).data || [])[0] || {};
+    if (typeof d.url !== 'string' || !d.url.startsWith('http')) return null;
+    const size = Number(d.size || 0);
+    if (size > 0 && size < 1200000) return null;
+    const br = Number(d.br || 0);
+    s.qualityTag = br >= 320000 ? '320K' : br >= 192000 ? '192K' : '128K';
+    const k = urlCacheKey(s);
+    if (k) URL_CACHE.set(k, { url: d.url, expire: Date.now() + URL_TTL });
+    return d.url;
+  } catch (e) { return null; }
+}
+async function resolveMainRaw(s) {
+  const u = extractUrl(await postYinyueku('types=url&id=' + enc(s.urlId)
+    + '&source=' + enc(s.source) + '&sign=' + enc(s.sign)));
+  return (u && !(await isPreviewClip(u, s))) ? u : null;
+}
+/** 终极兜底：按歌名搜主站拿到带 sign 的结果再取完整版（网易云来源缺 sign 时必要） */
+async function resolveByMainSearch(s) {
+  try {
+    const q = cleanQuery(s);
+    if (!q) return null;
+    let list = [];
+    try { list = await searchMain(q); } catch (e) {}
+    if (list && list.length) {
+      const hit = pickBest(list, s);
+      const u = await resolveMainRaw(hit);
+      if (u) return u;
+    }
+  } catch (e) {}
+  return null;
+}
+async function resolveMainDirect(s) {
+  const u = await resolveMainRaw(s);
+  return u || upgradeFromPreview(s, null);
+}
+async function resolveUrl(s, forceBackup = false, route = ROUTE_AUTO) {
   if (!s) return null;
-  if (forceBackup || s.provider === PROVIDER_GEQUHAI) {
+  if (route !== ROUTE_AUTO) invalidateUrl(s);
+  if (route === ROUTE_OFFICIAL) {
+    const u = await resolveFastNetease(s);
+    if (u) return u;
+    return upgradeFromPreview(s, null);
+  }
+  if (route === ROUTE_LOSSLESS) {
+    const u = await resolveNeteaseUrl(s);
+    if (u && !(await isPreviewClip(u, s))) return u;
+    return (await resolveMainRaw(s)) || (await resolveGequhaiUrl(s)) || fallbackResolve(s, false);
+  }
+  if (route === ROUTE_MAIN) return resolveMainDirect(s);
+  if (route === ROUTE_BACKUP || forceBackup || s.provider === PROVIDER_GEQUHAI) {
     const u = await resolveGequhaiUrl(s);
     return (u && await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
   }
+  const k = route === ROUTE_AUTO ? urlCacheKey(s) : '';
+  const hit = k ? URL_CACHE.get(k) : null;
+  if (hit && Date.now() < hit.expire) return hit.url;
+  if (hit) URL_CACHE.delete(k);
+  // 官方快通道 0.1~0.2s（自带 size 判试听），主站 3~4s 仅作兜底
+  const fast = route === ROUTE_AUTO ? await resolveFastNetease(s) : null;
+  if (fast) return fast;
   if (s.provider === PROVIDER_NETEASE) {
     const u = await resolveNeteaseUrl(s);
-    if (u) return u;
-    return fallbackResolve(s, false);
+    if (u && !(await isPreviewClip(u, s))) return u;
+    // 网易云未登录常给 30/45 秒试听，改走主站完整版
+    return (await resolveMainRaw(s)) || (await resolveByMainSearch(s)) || fallbackResolve(s, false);
   }
-  const u = await resolveMainUrl(s);
+  const u = await resolveMainDirect(s);
   if (!u) return upgradeFromPreview(s, null);
-  return (await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
+  if (k) URL_CACHE.set(k, { url: u, expire: Date.now() + URL_TTL });
+  return u;
 }
 async function resolvePic(s) {
   if (!s) return null;
@@ -1031,7 +1168,8 @@ module.exports = {
   PROVIDER_MAIN, PROVIDER_GEQUHAI, PROVIDER_NETEASE,
   makeSong, makeLocalSong, cacheKey, cleanTitle, cleanLocalTitle, cleanLocalArtist, norm,
   parseLrc, mergeTranslation, isJunk, indexAt,
-  sheets, loadSheet, search, searchNetease,
+  sheets, loadSheet, search, searchStreaming, searchNetease,
+  ROUTE_AUTO, ROUTE_OFFICIAL, ROUTE_LOSSLESS, ROUTE_MAIN, ROUTE_BACKUP, routeName, invalidateUrl,
   resolveUrl, resolvePic, resolveLyric, lookupQuark,
   matchLyric, matchLyricByQuery, matchCover
 };
