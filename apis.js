@@ -778,7 +778,7 @@ async function resolveNeteaseLyric(s) {
 async function isPreviewClip(url, s) {
   if (!url || !/^https?:\/\//.test(url)) return false;
   try {
-    const r = await request(url, { headers: { 'User-Agent': UA, Range: 'bytes=0-0' }, timeout: 7000 });
+    const r = await request(url, { headers: { 'User-Agent': UA, Range: 'bytes=0-0' }, timeout: 2500 });
     if (r.status !== 200 && r.status !== 206) return false;
     const cr = r.headers['content-range'];
     let total = 0;
