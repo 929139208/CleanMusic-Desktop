@@ -295,6 +295,19 @@ ipcMain.handle('app:probeAudio', (e, url) => wrap(() => probeAudio(url), { level
 ipcMain.handle('sheets:get', () => api.sheets());
 ipcMain.handle('api:search', (e, q) => wrap(() => api.search(q), { error: '搜索失败' }));
 ipcMain.handle('api:searchNetease', (e, q) => wrap(() => api.searchNetease(q), { error: '网易云搜索失败' }));
+// 在线聚合流式搜索：主站与歌曲海谁先回来先推给界面，不用等两边都完成
+ipcMain.handle('api:searchStreaming', (e, q, id) => {
+  const sender = e.sender;
+  const push = (ch, payload) => { try { if (!sender.isDestroyed()) sender.send(ch, payload); } catch (err) {} };
+  try {
+    api.searchStreaming(String(q || ''),
+      chunk => push('api:searchChunk', { id, chunk: chunk || [] }),
+      error => push('api:searchDone', { id, error: error || null }));
+  } catch (err) {
+    push('api:searchDone', { id, error: (err && err.message) || '搜索失败' });
+  }
+  return { ok: true };
+});
 ipcMain.handle('api:loadSheet', (e, p) => wrap(() => api.loadSheet(p), { error: '歌单加载失败' }));
 ipcMain.handle('api:resolveUrl', (e, s, forceBackup, route) => wrapValue(() => api.resolveUrl(s, forceBackup, route || 0)));
 ipcMain.handle('api:warmUrl', async (e, s) => { try { await api.warmUrl(s); } catch (err) {} return { ok: true }; });
