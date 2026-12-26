@@ -13,6 +13,28 @@ contextBridge.exposeInMainWorld('desktop', {
   sheets: () => invoke('sheets:get'),
   search: (q) => invoke('api:search', q),
   searchNetease: (q) => invoke('api:searchNetease', q),
+  // 流式搜索：在线主站/歌曲海每回来一批就回调 onChunk，全部结束回调 onDone(错误文案或 null)
+  searchStreaming: (q, onChunk, onDone) => {
+    const id = 's' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+    let finished = false;
+    const onC = (ev, m) => { if (m && m.id === id && typeof onChunk === 'function') onChunk(m.chunk || []); };
+    const onD = (ev, m) => {
+      if (!m || m.id !== id || finished) return;
+      finished = true;
+      ipcRenderer.removeListener('api:searchChunk', onC);
+      ipcRenderer.removeListener('api:searchDone', onD);
+      if (typeof onDone === 'function') onDone(m.error || null);
+    };
+    ipcRenderer.on('api:searchChunk', onC);
+    ipcRenderer.on('api:searchDone', onD);
+    invoke('api:searchStreaming', q, id).catch(err => {
+      if (finished) return;
+      finished = true;
+      ipcRenderer.removeListener('api:searchChunk', onC);
+      ipcRenderer.removeListener('api:searchDone', onD);
+      if (typeof onDone === 'function') onDone((err && err.message) || '搜索失败');
+    });
+  },
   loadSheet: (p) => invoke('api:loadSheet', p),
   resolveUrl: (s, forceBackup, route) => invoke('api:resolveUrl', s, forceBackup, route),
   warmUrl: (s) => invoke('api:warmUrl', s),
