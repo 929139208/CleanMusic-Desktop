@@ -773,16 +773,53 @@ async function resolveNeteaseLyric(s) {
   return lrcFromPair(await neteaseLyricText(sid)) || [];
 }
 
+// 试听片段检测：Range 取真实总长度，<1.2MB（约 30s@320K / 75s@128K）判为试听/截断。
+// 探测失败不误杀；标称时长 <120s 的短音频不拦截。
+async function isPreviewClip(url, s) {
+  if (!url || !/^https?:\/\//.test(url)) return false;
+  try {
+    const r = await request(url, { headers: { 'User-Agent': UA, Range: 'bytes=0-0' }, timeout: 7000 });
+    if (r.status !== 200 && r.status !== 206) return false;
+    const cr = r.headers['content-range'];
+    let total = 0;
+    if (cr) { const p = String(cr).split('/'); total = Number(p[p.length - 1]) || 0; }
+    if (!total) total = Number(r.headers['content-length'] || 0);
+    if (!total) return false;
+    const dur = Number(s && s.duration || 0);
+    if (dur > 0 && dur < 120000) return false;
+    return total < 1200000;
+  } catch (e) { return false; }
+}
+
+// 试听/失效时升级到网易云无损/320K 完整源，失败再回落原链接或歌曲海
+async function upgradeFromPreview(s, fallbackUrl) {
+  const sid = str(s && s.songId || '');
+  const canNetease = String(s && s.source || '').toLowerCase() === 'netease' || /^\d{6,}$/.test(sid);
+  if (canNetease) {
+    try {
+      const u = await resolveNeteaseUrl(s);
+      if (u && !(await isPreviewClip(u, s))) return u;
+    } catch (e) {}
+  }
+  if (fallbackUrl) return fallbackUrl;
+  return fallbackResolve(s, false);
+}
+
 // ===== 统一分流入口 =====
 async function resolveUrl(s, forceBackup = false) {
   if (!s) return null;
-  if (forceBackup || s.provider === PROVIDER_GEQUHAI) return resolveGequhaiUrl(s);
+  if (forceBackup || s.provider === PROVIDER_GEQUHAI) {
+    const u = await resolveGequhaiUrl(s);
+    return (u && await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
+  }
   if (s.provider === PROVIDER_NETEASE) {
     const u = await resolveNeteaseUrl(s);
     if (u) return u;
     return fallbackResolve(s, false);
   }
-  return resolveMainUrl(s);
+  const u = await resolveMainUrl(s);
+  if (!u) return upgradeFromPreview(s, null);
+  return (await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
 }
 async function resolvePic(s) {
   if (!s) return null;
