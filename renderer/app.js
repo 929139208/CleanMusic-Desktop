@@ -640,6 +640,8 @@ function playAt(i, resumePos) {
       S.playing = true;
       updatePlayButton();
       $('vinyl').classList.toggle('spinning', S.cfg.vinylOn);
+      // 起播 3 秒后预热下一首直链（写入主进程直链缓存），下一首/自动切歌秒开
+      scheduleWarmNext(song);
       // 已收藏但尚未缓存的在线歌：播放后自动后台缓存，下次点开直接本机秒开
       if (song.online && isFavorite(song) && !cacheStatus(song) && !S.cachePaths.has(songKey(song))) {
         setTimeout(() => downloadSong(song, true), 1500);
@@ -652,6 +654,51 @@ function playAt(i, resumePos) {
       toast('播放失败：' + (err.message || err));
     }
   })();
+}
+/** 起播后预热下一首直链（不抢起播带宽：3 秒后触发，只填主进程 URL_CACHE） */
+let warmTimer = 0;
+function scheduleWarmNext(song) {
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(() => {
+    if (S.current !== song || !S.playlist.length) return;
+    const order = Number(S.cfg.order) || 0;
+    if (order === 2) return; // 单曲循环不需要下一首
+    const n = S.playlist.length;
+    if (n < 2) return;
+    const i = order === 3 ? Math.floor(Math.random() * n) : (S.index + 1) % n;
+    const next = S.playlist[i === S.index ? (i + 1) % n : i];
+    if (next && next.online && D.warmUrl) D.warmUrl(next).catch(() => {});
+  }, 3000);
+}
+/** 标称时长（毫秒）：兼容历史按秒存储的在线歌（如 240 → 240000） */
+function nominalDurationMs(song) {
+  if (!song) return 0;
+  let d = Number(song.duration) || 0;
+  if (song.online && d > 0 && d < 3600) d *= 1000;
+  return d;
+}
+/** 试听片段兜底：列表标称几分钟、实际只给 30 秒片段的，用播放器实测时长拦下并自动换完整源（每首一次） */
+const previewGuard = new Set();
+function checkPreviewDuration() {
+  const song = S.current;
+  if (!song || !song.online || !S.sourceUrl) return;
+  if (S.lastRoute === '本机缓存' || S.sourceUrl.includes('/file?')) return;
+  if (previewGuard.has(songKey(song))) return;
+  const nominal = nominalDurationMs(song);
+  const actual = Number.isFinite(audio.duration) ? audio.duration * 1000 : 0;
+  if (nominal < 60000 || !actual || actual >= nominal * 0.6) return;
+  previewGuard.add(songKey(song));
+  const token = S.resolving;
+  setStatus('检测到试听片段，正在切换完整音源…');
+  D.resolveFullVersion(song).then(r => {
+    if (token !== S.resolving || S.current !== song) return;
+    if (!r || r.error || !r.value) { setStatus('该歌曲目前只有试听，暂无完整版音源'); return; }
+    S.sourceUrl = proxyUrl('stream', { url: r.value });
+    S.lastRoute = '完整音源';
+    audio.src = S.sourceUrl;
+    audio.load();
+    audio.play().catch(() => {});
+  }).catch(() => {});
 }
 function updateNowUI(song) {
   const title = song ? song.title : '未选择歌曲';
@@ -1091,7 +1138,7 @@ function showMoreMenu() {
     { label: '⚙ 管理扫描文件夹', run: manageDirs },
     { label: '⟳ 重新扫描本地歌曲', run: () => scanLocal(true) },
     { label: '🧹 清除已下载缓存', run: showClearCacheDialog },
-    { label: 'ℹ 关于 CleanMusic 桌面版', run: () => openModal('关于', `<p>CleanMusic 桌面音乐播放器 v1.1.0</p><p style="margin-top:10px;color:var(--sub)">汽水风格界面（封面氛围色随歌曲变化）。支持本地音乐、在线双音源搜索、网易云无损优先、歌单、逐字歌词、EQ 音效、缓存下载。</p>`) }
+    { label: 'ℹ 关于 CleanMusic 桌面版', run: () => openModal('关于', `<p>CleanMusic 桌面音乐播放器 v1.2.0</p><p style="margin-top:10px;color:var(--sub)">汽水风格界面（封面氛围色随歌曲变化）。支持本地音乐、在线双音源搜索、网易云无损优先、歌单、逐字歌词、EQ 音效、缓存下载。</p>`) }
   ]);
 }
 /** 单曲手动选音源解析（只对当前歌生效，下一首恢复自动） */
@@ -1480,6 +1527,7 @@ function bindEvents() {
   });
   $('volume').addEventListener('input', e => { audio.volume = Number(e.target.value) / 100; saveCfg({ volume: audio.volume }); });
 
+  audio.addEventListener('loadedmetadata', () => { checkPreviewDuration(); });
   audio.addEventListener('timeupdate', () => {
     const dur = audio.duration || 0, cur = audio.currentTime || 0;
     if (dur && Number.isFinite(dur)) {
