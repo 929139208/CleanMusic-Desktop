@@ -14,7 +14,18 @@ contextBridge.exposeInMainWorld('desktop', {
   search: (q) => invoke('api:search', q),
   searchNetease: (q) => invoke('api:searchNetease', q),
   loadSheet: (p) => invoke('api:loadSheet', p),
-  resolveUrl: (s, forceBackup) => invoke('api:resolveUrl', s, forceBackup),
+  resolveUrl: (s, forceBackup, route) => invoke('api:resolveUrl', s, forceBackup, route),
+  warmUrl: (s) => invoke('api:warmUrl', s),
+  resolveFullVersion: (s) => invoke('api:resolveFullVersion', s),
+  // 单曲手动选音源线路（与主进程 apis.js 的 ROUTE_* 对齐）
+  ROUTE_AUTO: 0, ROUTE_OFFICIAL: 1, ROUTE_LOSSLESS: 2, ROUTE_MAIN: 3, ROUTE_BACKUP: 4,
+  routeName: (r) => {
+    if (r === 1) return '网易云官方 320K';
+    if (r === 2) return '网易云无损优先';
+    if (r === 3) return '聚合主站';
+    if (r === 4) return '歌曲海备用';
+    return '自动';
+  },
   resolvePic: (s) => invoke('api:resolvePic', s),
   resolveLyric: (s) => invoke('api:resolveLyric', s),
   matchLyric: (s) => invoke('api:matchLyric', s),
