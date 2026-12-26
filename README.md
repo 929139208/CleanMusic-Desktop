@@ -5,6 +5,8 @@ CleanMusic 的 Windows 桌面版，使用 **Electron + 原生 HTML/CSS/JavaScrip
 
 > 纯源码仓库，不包含安装包/可执行文件；仅供学习交流使用。
 
+![搜索界面预览](docs/preview.png)
+
 ## 主要功能
 
 - **本地音乐**：扫描本地文件夹中的音频文件，支持列表浏览、搜索与播放
