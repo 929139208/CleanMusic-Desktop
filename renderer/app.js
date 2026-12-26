@@ -31,6 +31,7 @@ const S = {
   qualityInfo: null, qualityLabel: '音质', pendingRoute: 0, lastRoute: '自动'
 };
 
+function str(v) { return v == null ? '' : String(v); }
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
@@ -1062,25 +1063,38 @@ async function doSearch() {
   const q = $('etSearch').value.trim();
   if (!q) { toast('请输入关键词'); return; }
   addHistory(q);
+  // 搜索令牌：连续搜索时旧结果不回填，避免串台
+  const token = (S._searchSeq = (S._searchSeq || 0) + 1);
+  const mine = () => token === S._searchSeq;
   S.searchResults = [];
   const box = $('lvSearch');
   box.innerHTML = '<div class="loading">正在搜索「' + esc(q) + '」…</div>';
   switchView('search');
-  const hint = '正在搜索「' + q + '」…';
-  searchHint(hint);
+  searchHint('正在搜索「' + q + '」…');
 
   // 1) 本地：毫秒级先出结果
   const kw = q.toLowerCase();
   const local = S.playlist.filter(s => !s.online
     && (str(s.title).toLowerCase().includes(kw) || str(s.artist).toLowerCase().includes(kw)));
-  mergeUniqueSongs(S.searchResults, local);
   const counts = { local: local.length, netease: 0, online: 0 };
+  mergeUniqueSongs(S.searchResults, local);
   renderSearchResults();
   searchHint('本地 ' + counts.local + ' 首 · 正在搜索网易云与在线，结果陆续显示…');
 
-  let pending = 2;
+  const startedAt = Date.now();
+  let pending = 2, onlineDone = false, timer = null;
+  const stopTimer = () => { if (timer) { clearInterval(timer); timer = null; } };
+  // 在线源偶发要等几秒：显示已用秒数，避免像卡死
+  timer = setInterval(() => {
+    if (!mine() || pending <= 0) { stopTimer(); return; }
+    if (onlineDone) { searchHint('已找到 ' + S.searchResults.length + ' 首 · 正在等待网易云搜索结果…'); return; }
+    const sec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    searchHint('已找到 ' + S.searchResults.length + ' 首 · 在线源搜索中（已用 ' + sec + ' 秒，结果回来会立即显示）…');
+  }, 500);
   const finish = () => {
+    if (!mine()) { stopTimer(); return; }
     if (--pending > 0) return;
+    stopTimer();
     const total = S.searchResults.length;
     const msg = total > 0
       ? '共找到 ' + total + ' 首（去重后；本地 ' + counts.local + ' · 网易云 ' + counts.netease + ' · 在线源 ' + counts.online + ' 首）'
@@ -1088,8 +1102,9 @@ async function doSearch() {
     searchHint(msg);
   };
 
-  // 2) 网易云官方搜索（无损优先，通常 0.2~1s）
-  D.searchNetease(q).then(list => {
+  // 2) 网易云官方搜索（通常 0.2~1s）
+  Promise.resolve().then(() => D.searchNetease(q)).then(list => {
+    if (!mine() || !Array.isArray(list)) return;
     counts.netease = mergeUniqueSongs(S.searchResults, list);
     if (counts.netease > 0) {
       renderSearchResults();
@@ -1098,22 +1113,27 @@ async function doSearch() {
     }
   }).catch(() => {}).finally(finish);
 
-  // 3) 在线聚合主站 + 歌曲海：谁先回先显示
-  D.searchStreaming(q, chunk => {
-    if (!chunk || !chunk.length) return;
+  // 3) 在线聚合主站 + 歌曲海：谁先回先显示（流式推送）
+  const onChunk = chunk => {
+    if (!mine() || !Array.isArray(chunk) || !chunk.length) return;
     counts.online += chunk.length; // 按在线源返回条数计（去重后新增可能为 0，不能当没搜到）
     const added = mergeUniqueSongs(S.searchResults, chunk);
     if (added > 0) {
       renderSearchResults();
       searchHint('已找到 ' + S.searchResults.length + ' 首 · 正在补全其它音源…');
     }
-  }, error => {
-    const total = S.searchResults.length;
-    searchHint(total > 0
-      ? '共找到 ' + total + ' 首（去重后；本地 ' + counts.local + ' · 网易云 ' + counts.netease + ' · 在线源 ' + counts.online + ' 首）'
-      : (error || '没有找到相关歌曲'));
-    finish();
-  });
+  };
+  const onDone = () => { onlineDone = true; finish(); };
+  if (typeof D.searchStreaming === 'function') {
+    try { D.searchStreaming(q, onChunk, onDone); } catch (e) { onDone(); }
+  } else {
+    // 兼容旧 preload：没有流式接口时退回一次性搜索
+    Promise.resolve().then(() => D.search(q)).then(list => {
+      if (list && list.error) throw new Error(list.error);
+      if (mine() && Array.isArray(list)) onChunk(list);
+      onDone();
+    }).catch(() => onDone());
+  }
 }
 
 // ===== 更多功能 =====
@@ -1138,7 +1158,7 @@ function showMoreMenu() {
     { label: '⚙ 管理扫描文件夹', run: manageDirs },
     { label: '⟳ 重新扫描本地歌曲', run: () => scanLocal(true) },
     { label: '🧹 清除已下载缓存', run: showClearCacheDialog },
-    { label: 'ℹ 关于 CleanMusic 桌面版', run: () => openModal('关于', `<p>CleanMusic 桌面音乐播放器 v1.2.0</p><p style="margin-top:10px;color:var(--sub)">汽水风格界面（封面氛围色随歌曲变化）。支持本地音乐、在线双音源搜索、网易云无损优先、歌单、逐字歌词、EQ 音效、缓存下载。</p>`) }
+    { label: 'ℹ 关于 CleanMusic 桌面版', run: () => openModal('关于', `<p>CleanMusic 桌面音乐播放器 v1.2.1</p><p style="margin-top:10px;color:var(--sub)">汽水风格界面（封面氛围色随歌曲变化）。支持本地音乐、在线双音源搜索、网易云无损优先、歌单、逐字歌词、EQ 音效、缓存下载。</p>`) }
   ]);
 }
 /** 单曲手动选音源解析（只对当前歌生效，下一首恢复自动） */
