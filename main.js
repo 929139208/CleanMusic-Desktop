@@ -296,7 +296,9 @@ ipcMain.handle('sheets:get', () => api.sheets());
 ipcMain.handle('api:search', (e, q) => wrap(() => api.search(q), { error: '搜索失败' }));
 ipcMain.handle('api:searchNetease', (e, q) => wrap(() => api.searchNetease(q), { error: '网易云搜索失败' }));
 ipcMain.handle('api:loadSheet', (e, p) => wrap(() => api.loadSheet(p), { error: '歌单加载失败' }));
-ipcMain.handle('api:resolveUrl', (e, s, forceBackup) => wrapValue(() => api.resolveUrl(s, forceBackup)));
+ipcMain.handle('api:resolveUrl', (e, s, forceBackup, route) => wrapValue(() => api.resolveUrl(s, forceBackup, route || 0)));
+ipcMain.handle('api:warmUrl', async (e, s) => { try { await api.warmUrl(s); } catch (err) {} return { ok: true }; });
+ipcMain.handle('api:resolveFullVersion', (e, s) => wrapValue(() => api.resolveFullVersion(s)));
 ipcMain.handle('api:resolvePic', (e, s) => wrapValue(() => api.resolvePic(s)));
 ipcMain.handle('api:resolveLyric', (e, s) => wrapLines(() => api.resolveLyric(s)));
 ipcMain.handle('api:matchLyric', (e, s) => wrapValue(() => api.matchLyric(s)));
@@ -427,6 +429,18 @@ app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.disableHardwareAcceleration();
 
 app.whenReady().then(() => {
+  // 主站 sign 持久化：搜索时顺手登记，冷启动恢复，网易云歌缺 sign 时免去 10s+ 重搜
+  try {
+    const cfg0 = readConfig();
+    if (cfg0 && cfg0.mainSigns) api.loadSigns(cfg0.mainSigns);
+    api.setSignSink((k, v) => {
+      try {
+        const c = readConfig();
+        c.mainSigns = Object.assign({}, c.mainSigns || {}, { [k]: v });
+        writeConfig(c);
+      } catch (err) {}
+    });
+  } catch (err) {}
   proxyServer.listen(0, '127.0.0.1', () => { proxyPort = proxyServer.address().port; });
   createWindow();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
