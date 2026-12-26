@@ -20,7 +20,8 @@ const NETEASE_SEARCH = 'https://music.163.com/api/cloudsearch/pc';
 const NETEASE_PLAYLIST = 'https://music.163.com/api/playlist/detail?id=';
 const NETEASE_PLAYER = 'https://music.163.com/api/song/enhance/player/url/v1';
 const NETEASE_LYRIC = 'https://music.163.com/api/song/lyric';
-const NETEASE_OUTER = 'https://music.163.com/song/media/outer/url?id=';
+// 快捷完整源：302 跳转到网易云完整音频（VIP 歌实测 0.4~1.2s 给 7~24MB 完整 MP3）
+const METING_API = 'https://api.qijieya.cn/meting/';
 
 const PROVIDER_MAIN = 0;
 const PROVIDER_GEQUHAI = 1;
@@ -61,7 +62,7 @@ function request(url, opt = {}) {
       res.on('data', c => chunks.push(c));
       res.on('end', () => {
         const buffer = Buffer.concat(chunks);
-        resolve({ status: code, headers: res.headers, buffer, text: buffer.toString('utf8') });
+        resolve({ status: code, headers: res.headers, buffer, text: buffer.toString('utf8'), finalUrl: u.toString() });
       });
     });
     req.on('timeout', () => req.destroy(new Error('请求超时')));
@@ -244,6 +245,34 @@ const SHEETS = [
 ];
 function sheets() { return SHEETS; }
 
+// ===== 主站结果里记录 url_id → source 的 sign：网易云来源的歌缺 sign 时可走主站完整源，免去重搜 =====
+const MAIN_SIGN = new Map();
+let signSink = null;
+/** 由主进程注入持久化回调（写 userData/config.json 的 mainSigns） */
+function setSignSink(fn) { signSink = typeof fn === 'function' ? fn : null; }
+/** 启动时恢复历史 sign（避免每次冷启动都要重新搜索一次主站） */
+function loadSigns(obj) {
+  if (!obj || typeof obj !== 'object') return;
+  for (const k of Object.keys(obj)) if (obj[k]) MAIN_SIGN.set(k, String(obj[k]));
+}
+function rememberSign(o) {
+  if (!o) return;
+  const sign = str(o.sign);
+  const uid = str(o.url_id || o.urlId);
+  const src = str(o.source) || 'netease';
+  if (!sign || !uid) return;
+  const key = src + '|' + uid;
+  if (MAIN_SIGN.get(key) === sign) return;
+  MAIN_SIGN.set(key, sign);
+  if (signSink) { try { signSink(key, sign); } catch (e) {} }
+}
+function cachedSign(s) {
+  if (!s) return '';
+  const src = str(s.source), uid = str(s.urlId);
+  if (!uid) return '';
+  return MAIN_SIGN.get(src + '|' + uid) || MAIN_SIGN.get('netease|' + uid) || '';
+}
+
 // ===== 主站 yinyueku.cn =====
 async function postYinyueku(body) {
   const resp = await requestText(YINYUEKU, {
@@ -266,6 +295,7 @@ function parseMainArray(arr) {
   if (!Array.isArray(arr)) return list;
   for (const o of arr) {
     if (!o || typeof o !== 'object') continue;
+    rememberSign(o);
     const ar = Array.isArray(o.artist) ? o.artist.join(' / ') : str(o.artist);
     list.push(makeSong(Object.assign({}, o, { artist: ar || '未知歌手' })));
   }
@@ -553,7 +583,7 @@ function songFromNetease(song) {
   const s = makeSong({
     id: sid, name: str(song.name || '未知歌曲'), artist,
     album: str(al.name || '网易云音乐'),
-    duration: Number(song.dt || song.duration || 0) / 1000,
+    duration: Number(song.dt || song.duration || 0), // 毫秒（界面 fmt 与时长兜底统一按毫秒）
     source: 'netease', provider: PROVIDER_NETEASE
   });
   if (cover) s.picUrl = cover;
@@ -669,113 +699,133 @@ async function verifyQuality(url, claimed, sid) {
   if (/128/.test(str(claimed))) return '128K';
   return '在线';
 }
+/** 解析 "0.46 MB" / "8.2MB" / "0B" / "812KB" 之类的大小字符串为 MB，失败返回 -1 */
+function parseSizeMb(s) {
+  if (s == null) return -1;
+  const m = String(s).trim().toUpperCase().match(/([0-9]+(?:\.[0-9]+)?)\s*(TB|GB|MB|KB|B)/);
+  if (!m) return -1;
+  const v = Number(m[1]);
+  switch (m[2]) {
+    case 'TB': return v * 1024 * 1024;
+    case 'GB': return v * 1024;
+    case 'MB': return v;
+    case 'KB': return v / 1024;
+    default: return v / (1024 * 1024);
+  }
+}
+/**
+ * 快捷完整源：meting 接口（api.qijieya.cn/meting/?type=url&id=）302 跳转到网易云完整音频。
+ * 用 Range bytes=0-0 读真实总长（不整首下载），>=1.2MB 且非 html 才算完整版；拿不到返回 null。
+ */
+async function metingFullUrl(sid) {
+  if (!sid) return null;
+  try {
+    const r = await request(METING_API + '?type=url&id=' + enc(sid), {
+      headers: { 'User-Agent': UA, Range: 'bytes=0-0' }, timeout: 5500
+    });
+    if (r.status !== 200 && r.status !== 206) return null;
+    let total = 0;
+    const cr = String(r.headers['content-range'] || '');
+    const slash = cr.lastIndexOf('/');
+    if (slash >= 0) total = Number(cr.slice(slash + 1).trim()) || 0;
+    if (!total) total = Number(r.headers['content-length'] || 0);
+    if (total < 1200000) return null;
+    const ct = String(r.headers['content-type'] || '').toLowerCase();
+    if (ct.includes('text/html')) return null;
+    const u = r.finalUrl || '';
+    if (!/^https?:\/\//.test(u) || u.includes('api.qijieya.cn')) return null;
+    return u;
+  } catch (e) { return null; }
+}
 async function mirrorRoute(sid, route) {
   try {
     if (route === 0) {
+      // 海棠 API：size 形如 "0.46 MB" / "31.2 MB"
       const resp = await requestText('https://musicapi.haitangw.net/music/wy.php?id=' + enc(sid) + '&level=lossless&type=json', { headers: neteaseHeaders() });
       if (resp) {
         const d = JSON.parse(resp).data || {};
-        if (typeof d.url === 'string' && d.url.startsWith('http')) return [d.url, d.quality || '在线'];
+        if (typeof d.url === 'string' && d.url.startsWith('http')) return [d.url, d.quality || '在线', parseSizeMb(d.size)];
       }
     } else if (route === 1) {
+      // bugpk：size 形如 "8.22MB" / "0B"
       const resp = await requestText('https://api.bugpk.com/api/163_music?ids=' + enc(sid) + '&level=lossless&type=json', { headers: neteaseHeaders() });
       if (resp) {
         const o = JSON.parse(resp);
-        if (typeof o.url === 'string' && o.url.startsWith('http')) return [o.url, o.level || '在线'];
+        if (typeof o.url === 'string' && o.url.startsWith('http')) return [o.url, o.level || '在线', parseSizeMb(o.size)];
       }
     } else if (route === 2) {
+      // 官方无损接口：响应带 size 字节数
       const resp = await requestText(NETEASE_PLAYER + '?ids=%5B' + sid + '%5D&level=lossless&encodeType=flac', {
         method: 'POST', body: 'ids=[' + sid + ']&level=lossless&encodeType=flac',
         headers: neteaseHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
       });
       if (resp) {
         const d = (JSON.parse(resp).data || [])[0] || {};
-        if (typeof d.url === 'string' && d.url.startsWith('http')) return [d.url, Number(d.br || 0) >= 900000 ? '无损FLAC' : '高码率'];
+        if (typeof d.url === 'string' && d.url.startsWith('http')) {
+          const size = Number(d.size || 0);
+          return [d.url, Number(d.br || 0) >= 900000 ? '无损FLAC' : '高码率', size > 0 ? size / 1048576 : -1];
+        }
       }
     }
   } catch (e) {}
   return null;
 }
-async function neteaseFallback(s, cb) {
-  const q = cleanQuery(s);
-  if (!q) return null;
-  const list = await searchGequhaiSync(q);
-  if (!list || !list.length) return null;
-  let hit = list[0];
-  const want = str(s.artist).toLowerCase();
-  if (want) for (const c of list) if (str(c.artist).toLowerCase().includes(want)) { hit = c; break; }
-  return resolveGequhaiUrl(hit);
-}
+/**
+ * 网易云直链解析（快失败版，与安卓 v10.26 对齐）：
+ * 官方 exhigh 320K（0.1~0.2s，自带 size 判试听）→ 试听/无地址时先试 meting 快捷完整源
+ * → GD 无损（900ms 限时、连续失败冷却 60s）→ 海棠/bugpk/官方无损（按声明大小过滤试听）。
+ * 全失败返回 null，由上层改走主站完整源（主站同一首歌给 8~11MB 完整版）。
+ */
 async function resolveNeteaseUrl(s) {
   const sid = s.songId || (s.id > 0 ? String(s.id) : '');
-  if (!sid) return neteaseFallback(s);
-  const outer = NETEASE_OUTER + sid + '.mp3';
-  const gdP = Date.now() < gdCooldownUntil
-    ? Promise.resolve(null)
-    : gdMirrorFlac(sid).then(u => u ? [u, '无损FLAC'] : null).catch(() => null);
-  const exhighP = (async () => {
+  if (!sid) return null;
+  // 1) 官方 exhigh：响应自带 size，<1.2MB 即试听（网易云未登录只给 30/45 秒）
+  let trial = false;
+  try {
     const resp = await requestText(NETEASE_PLAYER + '?ids=%5B' + sid + '%5D&level=exhigh&encodeType=mp3', {
-      method: 'POST', body: 'ids=[' + sid + ']&level=exhigh&encodeType=mp3',
+      method: 'POST', body: 'ids=[' + sid + ']&level=exhigh&encodeType=mp3', timeout: 6000,
       headers: neteaseHeaders({ 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' })
     });
-    if (!resp) return null;
-    try {
+    if (resp) {
       const d = (JSON.parse(resp).data || [])[0] || {};
+      const size = Number(d.size || 0);
       if (typeof d.url === 'string' && d.url.startsWith('http')) {
-        const br = Number(d.br || 0);
-        return [d.url, br >= 320000 ? '320K' : br >= 192000 ? '192K' : '128K'];
+        if (!(size > 0 && size < 1200000)) {
+          const br = Number(d.br || 0);
+          s.qualityTag = br >= 320000 ? '320K' : br >= 192000 ? '192K' : '128K';
+          return d.url;
+        }
+        trial = true;
       }
-    } catch (e) {}
-    return null;
-  })();
-  const losslessTasks = [
-    gdP,
-    mirrorRoute(sid, 0),
-    mirrorRoute(sid, 1),
-    mirrorRoute(sid, 2)
-  ];
-  const fallbackTasks = [
-    exhighP,
-    headOk(outer, { 'User-Agent': UA, 'Referer': 'https://music.163.com/' })
-      .then(ok => ok ? [outer, '128K'] : null).catch(() => null)
-  ];
-  const race = (list, waitMs) => new Promise(resolve => {
-    let left = list.length, settled = false;
-    list.forEach(p => Promise.resolve(p).then(hit => {
-      if (settled) return;
-      if (hit && hit[0]) { settled = true; resolve({ hit }); }
-      else if (--left === 0) resolve(null);
-    }).catch(() => { if (--left === 0 && !settled) resolve(null); }));
-    if (waitMs) setTimeout(() => { if (!settled) resolve(null); }, waitMs);
-  });
-  // 无损镜像并发竞速（3s 窗口），用文件头 magic 验真，防止镜像谎报「FLAC 无损」实为 320K MP3
-  const losslessWinner = await new Promise(resolve => {
-    let left = losslessTasks.length, settled = false, best = null;
-    const finish = val => { if (!settled) { settled = true; resolve(val); } };
-    losslessTasks.forEach(p => Promise.resolve(p).then(async hit => {
-      if (settled) return;
-      if (!hit || !hit[0]) { if (--left === 0) finish(best); return; }
-      const probe = await probeMagic(hit[0]);
-      if (settled) return;
-      if (probe && probe.magic === 'fLaC') finish({ hit, flac: true });
-      else {
-        if (!best) best = { hit, flac: false };
-        if (--left === 0) finish(best);
-      }
-    }).catch(() => { if (--left === 0 && !settled) finish(best); }));
-    setTimeout(() => { if (!settled) finish(best); }, 1200);
-  });
-  if (losslessWinner && losslessWinner.flac) gdFailStreak = 0;
-  else if (++gdFailStreak >= 2) { gdCooldownUntil = Date.now() + 60000; gdFailStreak = 0; }
-  const winner = (losslessWinner && losslessWinner.flac) ? losslessWinner
-    : (losslessWinner || await race(fallbackTasks, 0));
-  if (winner) {
-    const [url, claimed] = winner.hit;
-    // 音质校验异步进行，不阻塞起播
-    verifyQuality(url, claimed, sid).then(tag => { s.qualityTag = tag; }).catch(() => {});
-    return url;
+    }
+  } catch (e) {}
+  // 2) 试听/没给地址：先试 meting 快捷完整源（实测 0.4~1.2s 拿到完整 MP3）
+  const meting = await metingFullUrl(sid);
+  if (meting) { s.qualityTag = '320K'; return meting; }
+  if (trial) return null; // 官方明确只给试听：交给上层主站完整源
+  // 3) GD 音乐台 FLAC（900ms 限时，连续失败冷却 60s）
+  if (Date.now() >= gdCooldownUntil) {
+    let gd = null;
+    try { gd = await Promise.race([gdMirrorFlac(sid), sleep(900).then(() => null)]); } catch (e) {}
+    if (gd && gd.startsWith('http')) {
+      gdFailStreak = 0;
+      s.qualityTag = await verifyQuality(gd, '无损FLAC', sid);
+      return gd;
+    }
+    if (++gdFailStreak >= 2) { gdCooldownUntil = Date.now() + 60000; gdFailStreak = 0; }
   }
-  return neteaseFallback(s);
+  // 4) 海棠 / bugpk / 官方无损：按响应声明的大小先过滤试听，全部不成则失败
+  for (const route of [0, 1, 2]) {
+    let hit = null;
+    try { hit = await mirrorRoute(sid, route); } catch (e) { hit = null; }
+    if (!hit || !hit[0] || !/^https?:/.test(hit[0])) continue;
+    const sizeMb = Number(hit[2]);
+    if (sizeMb > 0 && sizeMb * 1048576 < 2400000) continue; // 声明就是试听/截断
+    if (sizeMb < 0 && await isPreviewClip(hit[0], s)) continue; // 大小未知时探一次
+    s.qualityTag = await verifyQuality(hit[0], hit[1], sid);
+    return hit[0];
+  }
+  return null;
 }
 /** 网易云官方搜索（本地歌词匹配主链路，yinyueku 关闭公共 API 后仍稳定可用） */
 async function neteaseSearchItems(name) {
@@ -844,7 +894,7 @@ async function isPreviewClip(url, s) {
   } catch (e) { return false; }
 }
 
-// 试听/失效时升级到网易云无损/320K 完整源，失败再回落原链接或歌曲海
+// 试听/失效时升级：先重解析网易云完整源，仍失败再走主站完整版（含按歌名重搜）
 async function upgradeFromPreview(s, fallbackUrl) {
   const sid = str(s && s.songId || '');
   const canNetease = String(s && s.source || '').toLowerCase() === 'netease' || /^\d{6,}$/.test(sid);
@@ -854,12 +904,10 @@ async function upgradeFromPreview(s, fallbackUrl) {
       if (u && !(await isPreviewClip(u, s))) return u;
     } catch (e) {}
   }
-  try { const m = await resolveMainRaw(s) || await resolveByMainSearch(s); if (m) return m; } catch (e) {}
-  if (fallbackUrl) return fallbackUrl;
-  return fallbackResolve(s, false);
+  return resolveMainFull(s, fallbackUrl);
 }
 
-// ===== 统一分流入口（与安卓版对齐：官方快通道 + 直链缓存 + 单曲手动选源） =====
+// ===== 统一分流入口（与安卓 v10.26 对齐：快通道 + 直链缓存 + 并发合并 + 单曲手动选源） =====
 const ROUTE_AUTO = 0, ROUTE_OFFICIAL = 1, ROUTE_LOSSLESS = 2, ROUTE_MAIN = 3, ROUTE_BACKUP = 4;
 function routeName(r) {
   if (r === ROUTE_OFFICIAL) return '网易云官方 320K';
@@ -899,9 +947,32 @@ async function resolveFastNetease(s) {
   } catch (e) { return null; }
 }
 async function resolveMainRaw(s) {
+  const sign = str(s.sign) || cachedSign(s); // 搜索时顺手登记的主站 sign，省掉一次 10s+ 的重搜
   const u = extractUrl(await postYinyueku('types=url&id=' + enc(s.urlId)
-    + '&source=' + enc(s.source) + '&sign=' + enc(s.sign)));
+    + '&source=' + enc(s.source) + '&sign=' + enc(sign)));
   return (u && !(await isPreviewClip(u, s))) ? u : null;
+}
+/** 主站完整源（同一首歌主站给 8~11MB 完整版）：先缓存 sign 直取，仍不行按歌名重搜主站 */
+async function resolveMainFull(s, fallbackUrl) {
+  try {
+    const sign = str(s.sign) || cachedSign(s);
+    const url = extractUrl(await postYinyueku('types=url&id=' + enc(str(s.urlId))
+      + '&source=' + enc(str(s.source)) + '&sign=' + enc(sign)));
+    if (url && !(await isPreviewClip(url, s))) {
+      const k = urlCacheKey(s);
+      if (k) URL_CACHE.set(k, { url, expire: Date.now() + URL_TTL });
+      return url;
+    }
+    if (fallbackUrl && !(await isPreviewClip(fallbackUrl, s))) return fallbackUrl;
+  } catch (e) {
+    if (fallbackUrl && !(await isPreviewClip(fallbackUrl, s))) return fallbackUrl;
+  }
+  return resolveByMainSearch(s);
+}
+/** 试听兜底：强制重新解析完整版（忽略当前失效直链），每首歌调用一次 */
+async function resolveFullVersion(s) {
+  if (!s) return null;
+  return resolveMainFull(s, null);
 }
 /** 终极兜底：按歌名搜主站拿到带 sign 的结果再取完整版（网易云来源缺 sign 时必要） */
 async function resolveByMainSearch(s) {
@@ -919,8 +990,44 @@ async function resolveByMainSearch(s) {
   return null;
 }
 async function resolveMainDirect(s) {
-  const u = await resolveMainRaw(s);
-  return u || upgradeFromPreview(s, null);
+  try {
+    const sign = str(s.sign) || cachedSign(s);
+    const url = extractUrl(await postYinyueku('types=url&id=' + enc(str(s.urlId))
+      + '&source=' + enc(str(s.source)) + '&sign=' + enc(sign)));
+    if (url && !(await isPreviewClip(url, s))) return url;
+  } catch (e) {}
+  return upgradeFromPreview(s, null);
+}
+/** 同一直链的并发解析请求合并（预取与手动切歌撞同一首只解析一次） */
+const PENDING = new Map();
+async function resolveAutoCore(s, k) {
+  if (s.provider === PROVIDER_NETEASE) {
+    // 网易云未登录常给 30/45 秒试听：完整源（exhigh → meting → 无损）拿不到就改走主站完整版
+    const u = await resolveNeteaseUrl(s);
+    if (u && !(await isPreviewClip(u, s))) {
+      if (k) URL_CACHE.set(k, { url: u, expire: Date.now() + URL_TTL });
+      return u;
+    }
+    return (await resolveMainFull(s, null)) || (await fallbackResolve(s, false));
+  }
+  // 非网易云来源：优先官方 exhigh 快通道（0.1~0.2s，自带 size 判试听），主站 3~4s 兜底
+  const fast = await resolveFastNetease(s);
+  if (fast) return fast;
+  try {
+    const sign = str(s.sign) || cachedSign(s);
+    const url = extractUrl(await postYinyueku('types=url&id=' + enc(str(s.urlId))
+      + '&source=' + enc(str(s.source)) + '&sign=' + enc(sign)));
+    if (url) {
+      if (!(await isPreviewClip(url, s))) {
+        if (k) URL_CACHE.set(k, { url, expire: Date.now() + URL_TTL });
+        return url;
+      }
+      return upgradeFromPreview(s, url); // 主站只给试听 → 换网易云完整源
+    }
+    return upgradeFromPreview(s, null); // 主站直链失效 → 无损源/备用源兜底
+  } catch (e) {
+    return upgradeFromPreview(s, null);
+  }
 }
 async function resolveUrl(s, forceBackup = false, route = ROUTE_AUTO) {
   if (!s) return null;
@@ -933,30 +1040,35 @@ async function resolveUrl(s, forceBackup = false, route = ROUTE_AUTO) {
   if (route === ROUTE_LOSSLESS) {
     const u = await resolveNeteaseUrl(s);
     if (u && !(await isPreviewClip(u, s))) return u;
-    return (await resolveMainRaw(s)) || (await resolveGequhaiUrl(s)) || fallbackResolve(s, false);
+    return (await resolveMainRaw(s)) || (await resolveByMainSearch(s)) || (await resolveGequhaiUrl(s)) || fallbackResolve(s, false);
   }
   if (route === ROUTE_MAIN) return resolveMainDirect(s);
   if (route === ROUTE_BACKUP || forceBackup || s.provider === PROVIDER_GEQUHAI) {
     const u = await resolveGequhaiUrl(s);
-    return (u && await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
+    if (!u) return upgradeFromPreview(s, null);
+    return (await isPreviewClip(u, s)) ? upgradeFromPreview(s, u) : u;
   }
-  const k = route === ROUTE_AUTO ? urlCacheKey(s) : '';
+  const k = urlCacheKey(s);
   const hit = k ? URL_CACHE.get(k) : null;
   if (hit && Date.now() < hit.expire) return hit.url;
   if (hit) URL_CACHE.delete(k);
-  // 官方快通道 0.1~0.2s（自带 size 判试听），主站 3~4s 仅作兜底
-  const fast = route === ROUTE_AUTO ? await resolveFastNetease(s) : null;
-  if (fast) return fast;
-  if (s.provider === PROVIDER_NETEASE) {
-    const u = await resolveNeteaseUrl(s);
-    if (u && !(await isPreviewClip(u, s))) return u;
-    // 网易云未登录常给 30/45 秒试听，改走主站完整版
-    return (await resolveMainRaw(s)) || (await resolveByMainSearch(s)) || fallbackResolve(s, false);
+  if (!k) return resolveAutoCore(s, null);
+  const inflight = PENDING.get(k);
+  if (inflight) return inflight;
+  const p = resolveAutoCore(s, k);
+  PENDING.set(k, p);
+  p.catch(() => {}).finally(() => { if (PENDING.get(k) === p) PENDING.delete(k); });
+  return p;
+}
+/** 后台预热下一首直链（只填直链缓存，不回调 UI），下一首/自动切歌时秒开 */
+async function warmUrl(s) {
+  if (!s || !s.online) return;
+  const k = urlCacheKey(s);
+  if (k) {
+    const hit = URL_CACHE.get(k);
+    if (hit && Date.now() < hit.expire) return;
   }
-  const u = await resolveMainDirect(s);
-  if (!u) return upgradeFromPreview(s, null);
-  if (k) URL_CACHE.set(k, { url: u, expire: Date.now() + URL_TTL });
-  return u;
+  try { await resolveUrl(s, false, ROUTE_AUTO); } catch (e) {}
 }
 async function resolvePic(s) {
   if (!s) return null;
@@ -1170,6 +1282,7 @@ module.exports = {
   parseLrc, mergeTranslation, isJunk, indexAt,
   sheets, loadSheet, search, searchStreaming, searchNetease,
   ROUTE_AUTO, ROUTE_OFFICIAL, ROUTE_LOSSLESS, ROUTE_MAIN, ROUTE_BACKUP, routeName, invalidateUrl,
-  resolveUrl, resolvePic, resolveLyric, lookupQuark,
+  resolveUrl, warmUrl, resolveFullVersion, resolvePic, resolveLyric, lookupQuark,
+  setSignSink, loadSigns, cachedSign, metingFullUrl,
   matchLyric, matchLyricByQuery, matchCover
 };
