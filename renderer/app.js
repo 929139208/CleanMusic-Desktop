@@ -28,7 +28,7 @@ const S = {
   toastTimer: 0, saveTimer: 0,
   view: 'now', navStack: ['now'], navPos: 0,
   ambientUrl: '', lastMuteVolume: 0.8, lyricScrollLockUntil: 0,
-  qualityInfo: null, qualityLabel: '音质'
+  qualityInfo: null, qualityLabel: '音质', pendingRoute: 0, lastRoute: '自动'
 };
 
 function esc(s) {
@@ -435,16 +435,23 @@ function renderQueue() {
   box.querySelectorAll('.song-row').forEach(row =>
     row.addEventListener('click', () => playAt(Number(row.dataset.i))));
 }
+function sourceTagOf(s) {
+  if (!s) return '';
+  if (!s.online) return '[本地]';
+  if (s.provider === 2) return '[网易云]';
+  if (s.provider === 1) return '[歌曲海]';
+  return '[主站]';
+}
 function renderSearchResults() {
   const box = $('lvSearch');
-  if (!S.searchResults.length) { box.innerHTML = '<div class="loading">输入关键词，搜在线 / 网易云 / 本地</div>'; return; }
+  if (!S.searchResults.length) { box.innerHTML = '<div class="loading">输入歌名或歌手后点搜索，结果会分批显示</div>'; return; }
   box.innerHTML = S.searchResults.map((s, i) => `
     <div class="song-row" data-i="${i}">
       <span class="row-idx">${i + 1}</span>
       ${coverHtml(s, 'row-cover')}
       <div class="row-main">
-        <div class="row-title">${esc(s.title)}</div>
-        <div class="row-sub">${esc(s.artist)} · ${esc(s.album || '')} ${s.provider === 2 ? '· 网易云' : s.provider === 1 ? '· 歌曲海' : ''}</div>
+        <div class="row-title">${esc(s.title)} <span style="font-size:11px;color:var(--accent);font-weight:400">${sourceTagOf(s)}</span></div>
+        <div class="row-sub">${esc(s.artist)} · ${esc(s.album || '')}</div>
       </div>
       <span class="row-dur">${s.duration ? fmt(s.duration) : ''}</span>
     </div>`).join('');
@@ -505,7 +512,7 @@ function renderHistory() {
   const list = S.cfg.searchHistory || [];
   $('historyRow').innerHTML = list.map(q => `<button class="history-chip" data-q="${esc(q)}">${esc(q)}</button>`).join('');
   $('historyRow').querySelectorAll('.history-chip').forEach(b =>
-    b.addEventListener('click', () => { $('etSearch').value = b.dataset.q; doSearch('online'); }));
+    b.addEventListener('click', () => { $('etSearch').value = b.dataset.q; doSearch(); }));
 }
 function addHistory(q) {
   q = String(q || '').trim();
@@ -589,12 +596,14 @@ function playAt(i, resumePos) {
         S.sourceUrl = proxyUrl('file', { path: song.path });
         audio.src = S.sourceUrl;
       } else {
-        const cached = await D.cachePath(song);
-        if (cached) { S.cachePaths.add(songKey(song)); song.cachePath = cached; setStatus('本机缓存播放'); }
+        const route = S.pendingRoute || D.ROUTE_AUTO;
+        S.pendingRoute = D.ROUTE_AUTO;
+        const cached = route === D.ROUTE_AUTO ? await D.cachePath(song) : null;
+        if (cached) { S.cachePaths.add(songKey(song)); song.cachePath = cached; S.lastRoute = '本机缓存'; setStatus('本机缓存播放'); }
         let url, rawUrl = '';
         if (cached) url = proxyUrl('file', { path: cached });
         else {
-          const r = await D.resolveUrl(song, false);
+          const r = await D.resolveUrl(song, false, route);
           if (token !== S.resolving) return;
           if (!r || r.error || !r.value) {
             const b = await D.resolveUrl(song, true);
@@ -609,6 +618,7 @@ function playAt(i, resumePos) {
           }
         }
         if (token !== S.resolving) return;
+        S.lastRoute = D.routeName(route);
         S.sourceUrl = url;
         audio.src = url;
         D.probeAudio(rawUrl || url).then(info => {
@@ -982,24 +992,81 @@ async function openFiles() {
   playAt(0);
 }
 
-// ===== 搜索 =====
-async function doSearch(kind) {
+// ===== 统一搜索：本地即时 + 网易云与在线流式追加，全程有提示 =====
+function searchDedupKey(s) {
+  return str(s.title).toLowerCase().replace(/\s/g, '') + '|' + str(s.artist).toLowerCase().replace(/\s/g, '');
+}
+function mergeUniqueSongs(dst, src) {
+  if (!Array.isArray(src) || !src.length) return 0;
+  const seen = new Set(dst.map(searchDedupKey));
+  let added = 0;
+  for (const s of src) {
+    const k = searchDedupKey(s);
+    if (seen.add(k)) { dst.push(s); added++; }
+  }
+  return added;
+}
+function searchHint(text) {
+  const el = $('searchHint');
+  if (el) el.textContent = text;
+  setStatus(text);
+}
+async function doSearch() {
   const q = $('etSearch').value.trim();
   if (!q) { toast('请输入关键词'); return; }
   addHistory(q);
+  S.searchResults = [];
   const box = $('lvSearch');
   box.innerHTML = '<div class="loading">正在搜索「' + esc(q) + '」…</div>';
   switchView('search');
-  let r;
-  if (kind === 'local') {
-    const all = S.playlist.filter(s => !s.online);
-    const kw = q.toLowerCase();
-    r = all.filter(s => s.title.toLowerCase().includes(kw) || s.artist.toLowerCase().includes(kw));
-  } else if (kind === 'netease') r = await D.searchNetease(q);
-  else r = await D.search(q);
-  if (r && r.error) { S.searchResults = []; box.innerHTML = '<div class="loading">' + esc(r.error) + '</div>'; return; }
-  S.searchResults = Array.isArray(r) ? r : [];
+  const hint = '正在搜索「' + q + '」…';
+  searchHint(hint);
+
+  // 1) 本地：毫秒级先出结果
+  const kw = q.toLowerCase();
+  const local = S.playlist.filter(s => !s.online
+    && (str(s.title).toLowerCase().includes(kw) || str(s.artist).toLowerCase().includes(kw)));
+  mergeUniqueSongs(S.searchResults, local);
+  const counts = { local: local.length, netease: 0, online: 0 };
   renderSearchResults();
+  searchHint('本地 ' + counts.local + ' 首 · 正在搜索网易云与在线，结果陆续显示…');
+
+  let pending = 2;
+  const finish = () => {
+    if (--pending > 0) return;
+    const total = S.searchResults.length;
+    const msg = total > 0
+      ? '共找到 ' + total + ' 首（去重后；本地 ' + counts.local + ' · 网易云 ' + counts.netease + ' · 在线源 ' + counts.online + ' 首）'
+      : '没有找到相关歌曲，换个关键词试试';
+    searchHint(msg);
+  };
+
+  // 2) 网易云官方搜索（无损优先，通常 0.2~1s）
+  D.searchNetease(q).then(list => {
+    counts.netease = mergeUniqueSongs(S.searchResults, list);
+    if (counts.netease > 0) {
+      renderSearchResults();
+      searchHint('已找到 ' + S.searchResults.length + ' 首（本地 ' + counts.local
+        + ' · 网易云 ' + counts.netease + '）· 仍在搜索在线…');
+    }
+  }).catch(() => {}).finally(finish);
+
+  // 3) 在线聚合主站 + 歌曲海：谁先回先显示
+  D.searchStreaming(q, chunk => {
+    if (!chunk || !chunk.length) return;
+    counts.online += chunk.length; // 按在线源返回条数计（去重后新增可能为 0，不能当没搜到）
+    const added = mergeUniqueSongs(S.searchResults, chunk);
+    if (added > 0) {
+      renderSearchResults();
+      searchHint('已找到 ' + S.searchResults.length + ' 首 · 正在补全其它音源…');
+    }
+  }, error => {
+    const total = S.searchResults.length;
+    searchHint(total > 0
+      ? '共找到 ' + total + ' 首（去重后；本地 ' + counts.local + ' · 网易云 ' + counts.netease + ' · 在线源 ' + counts.online + ' 首）'
+      : (error || '没有找到相关歌曲'));
+    finish();
+  });
 }
 
 // ===== 更多功能 =====
@@ -1008,6 +1075,7 @@ function showMoreMenu() {
   showMenu('更多功能', [
     { label: '🎚 音效设置：EQ / 响度均衡', run: showEqDialog },
     { label: '🔊 音质详情：' + (song && (song.qualityTag || (song.online ? '在线' : '本地文件')) || '未播放'), run: showQualityDialog },
+    { label: '🔌 手动选音源解析', run: showSourceRouteDialog },
     { label: '◉ 黑胶唱片：' + (S.cfg.vinylOn ? '开' : '关'), run: () => { saveCfg({ vinylOn: !S.cfg.vinylOn }); applyTheme(); } },
     { label: '🔁 播放模式：' + (ORDER_NAMES[Number(S.cfg.order) || 0]), run: cycleOrder },
     { label: '⏰ 睡眠定时', run: showSleepDialog },
@@ -1025,6 +1093,26 @@ function showMoreMenu() {
     { label: '🧹 清除已下载缓存', run: showClearCacheDialog },
     { label: 'ℹ 关于 CleanMusic 桌面版', run: () => openModal('关于', `<p>CleanMusic 桌面音乐播放器 v1.1.0</p><p style="margin-top:10px;color:var(--sub)">汽水风格界面（封面氛围色随歌曲变化）。支持本地音乐、在线双音源搜索、网易云无损优先、歌单、逐字歌词、EQ 音效、缓存下载。</p>`) }
   ]);
+}
+/** 单曲手动选音源解析（只对当前歌生效，下一首恢复自动） */
+function showSourceRouteDialog() {
+  const song = S.current;
+  if (!song || !song.online) { toast('本地歌曲无需在线解析'); return; }
+  const routes = [D.ROUTE_AUTO, D.ROUTE_OFFICIAL, D.ROUTE_LOSSLESS, D.ROUTE_MAIN, D.ROUTE_BACKUP];
+  const labels = [
+    '自动选择（推荐）· 最快且自动避开试听',
+    '网易云官方 320K · 最快约 0.1 秒',
+    '网易云无损 FLAC 优先 · 慢但音质最好',
+    '聚合主站 yinyueku · 备用线路',
+    '歌曲海备用 · 最后一重兜底'
+  ];
+  showMenu('当前歌曲解析线路：' + song.title, labels.map((label, i) => ({
+    label, run: () => {
+      S.pendingRoute = routes[i];
+      toast('已切换：' + D.routeName(routes[i]) + '，正在重新加载…');
+      playAt(S.index >= 0 ? S.index : 0, 0);
+    }
+  })));
 }
 function showThemeDialog() {
   const cur = Number(S.cfg.themeId) || 0;
@@ -1175,6 +1263,7 @@ function showQualityDialog() {
   if (info && info.bits) rows.push(['位深', info.bits + ' bit']);
   if (size) rows.push(['文件大小', sizeText(size)]);
   rows.push(['播放源', s.cachePath ? '本机缓存' : s.online ? '在线直链' : '本地文件']);
+  if (s.online) rows.push(['解析线路', S.lastRoute || '自动']);
   rows.push(['音源', s.online ? (s.provider === 2 ? '网易云' : s.provider === 1 ? '歌曲海' : '音乐库') : '本机音频']);
   if (s.qualityTag) rows.push(['音源标注', s.qualityTag]);
   const html = `<div class="q-card">
@@ -1189,7 +1278,7 @@ function showQualityDialog() {
   if (btn) btn.addEventListener('click', () => {
     closeModal();
     $('etSearch').value = s.title + ' ' + s.artist;
-    doSearch('netease');
+    doSearch();
   });
 }
 function showBigCover() {
@@ -1319,11 +1408,8 @@ function bindEvents() {
   $('btnPlayAll').addEventListener('click', () => { if (S.playlist.length) { switchView('now'); playAt(0); } else toast('还没有歌曲'); });
   $('tvListName').addEventListener('click', () => openLocalMusic(false));
 
-  $('etSearch').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch('online'); });
-  $('btnSearchGo').addEventListener('click', () => doSearch('online'));
-  $('btnSearchLocal').addEventListener('click', () => doSearch('local'));
-  $('btnSearchOnline').addEventListener('click', () => doSearch('online'));
-  $('btnSearchLossless').addEventListener('click', () => doSearch('netease'));
+  $('etSearch').addEventListener('keydown', e => { if (e.key === 'Enter') doSearch(); });
+  $('btnSearchAll').addEventListener('click', () => doSearch());
   $('btnClearHistory').addEventListener('click', () => { saveCfg({ searchHistory: [] }); renderHistory(); toast('搜索历史已清除'); });
 
   $('btnToggleVinyl').addEventListener('click', () => { saveCfg({ vinylOn: !S.cfg.vinylOn }); applyTheme(); });
